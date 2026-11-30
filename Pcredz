@@ -40,6 +40,7 @@ ntlm_challenge = {}
 ftp_users = {}
 seen_credentials = set()
 logged_messages = set()
+kerberos_salts = {}  # client-ip -> {etype: salt} from KRB-ERROR PA-ETYPE-INFO2
 detected_offset = None
 disabled_protocols = set()  # Protocols to skip
 excluded_hosts = set()  # IPs to exclude from capture
@@ -378,54 +379,380 @@ def extract_ldap_simple_bind(payload, src, sport, dst, dport):
     except (IndexError, UnicodeDecodeError, struct.error):
         pass
 
+# --------------------------------------------------------------------------- #
+# Kerberos extraction via proper DER parsing.
+#
+# Covers (all crackable with hashcat):
+#   * AS-REQ PA-ENC-TIMESTAMP  -> $krb5pa$    (etypes 23/17/18/3/1)  7500/19800/19900/39000/39300
+#   * AS-REP enc-part          -> $krb5asrep$ (etypes 23/17/18/3/1)  18200/32100/32200/38600/39200
+#   * TGS-REP ticket enc-part  -> $krb5tgs$   (etypes 23/17/18/3/1)  13100/19600/19700/38500/39100  (Kerberoast)
+#   * KRB-ERROR PA-ETYPE-INFO2 -> salt cache (feeds the AES krb5pa explicit-salt form)
+#
+# Hash-string layouts mirror impacket's GetUserSPNs.py / GetNPUsers.py (the
+# de-facto format that feeds hashcat). The RC4 $krb5pa$23$ output is kept
+# byte-identical to the previous offset-based extractor.
+# --------------------------------------------------------------------------- #
+
+# Kerberos message [APPLICATION n] tags (RFC 4120)
+_TAG_TICKET  = 0x61  # [APPLICATION 1]
+_TAG_AS_REQ  = 0x6a  # [APPLICATION 10]
+_TAG_AS_REP  = 0x6b  # [APPLICATION 11]
+_TAG_TGS_REQ = 0x6c  # [APPLICATION 12]
+_TAG_TGS_REP = 0x6d  # [APPLICATION 13]
+_TAG_KRB_ERR = 0x7e  # [APPLICATION 30]
+_MSG_TAGS = (_TAG_AS_REQ, _TAG_AS_REP, _TAG_TGS_REQ, _TAG_TGS_REP, _TAG_KRB_ERR)
+
+# Encryption types we emit hashes for
+_ET_DES_CRC = 1   # des-cbc-crc  (hashcat 39300 pa / 39200 asrep / 39100 tgs)
+_ET_DES_MD5 = 3   # des-cbc-md5  (hashcat 39000 pa / 38600 asrep / 38500 tgs)
+_ET_AES128  = 17  # aes128-cts-hmac-sha1-96
+_ET_AES256  = 18  # aes256-cts-hmac-sha1-96
+_ET_RC4     = 23  # rc4-hmac
+_KNOWN_ETYPES = (_ET_DES_CRC, _ET_DES_MD5, _ET_AES128, _ET_AES256, _ET_RC4)
+
+# padata-type values
+_PA_ENC_TIMESTAMP = 2
+_PA_ETYPE_INFO2   = 19
+
+
+# Minimal DER parser (definite-length only; Kerberos never uses indefinite).
+def _der_len(buf, i):
+    """Return (length, index_after_length_field)."""
+    b = buf[i]
+    i += 1
+    if b < 0x80:
+        return b, i
+    n = b & 0x7f
+    if n == 0 or n > 4 or i + n > len(buf):
+        raise ValueError('bad DER length')
+    return int.from_bytes(buf[i:i + n], 'big'), i + n
+
+
+def _der_tlv(buf, i):
+    """Return (tag, value_bytes, index_after_value) for the TLV at buf[i]."""
+    if i + 1 > len(buf):
+        raise ValueError('truncated DER')
+    tag = buf[i]
+    length, j = _der_len(buf, i + 1)
+    end = j + length
+    if end > len(buf):
+        raise ValueError('DER value past end of buffer')
+    return tag, buf[j:end], end
+
+
+def _der_children(buf):
+    """Yield (tag, value) for each TLV in a constructed value's content."""
+    i = 0
+    n = len(buf)
+    while i < n:
+        tag, val, i = _der_tlv(buf, i)
+        yield tag, val
+
+
+def _seq_fields(seq_value):
+    """Map context-tag number -> inner value bytes for a SEQUENCE's children.
+
+    Kerberos SEQUENCE members are tagged [n] (0xa0+n, context/constructed).
+    The returned value is the raw content of that context wrapper, which is
+    itself a single DER element (unwrap it with _der_tlv to read the type).
+    """
+    out = {}
+    for tag, val in _der_children(seq_value):
+        if 0xa0 <= tag <= 0xbe:
+            out[tag - 0xa0] = val
+    return out
+
+
+def _inner_int(ctx_val):
+    """ctx_val wraps an INTEGER -> python int."""
+    _, v, _ = _der_tlv(ctx_val, 0)
+    return int.from_bytes(v, 'big') if v else 0
+
+
+def _inner_str(ctx_val):
+    """ctx_val wraps a GeneralString/IA5String -> python str (latin-1)."""
+    _, v, _ = _der_tlv(ctx_val, 0)
+    return v.decode('latin-1')
+
+
+def _principal(ctx_val):
+    """ctx_val wraps a PrincipalName -> list of name-string components."""
+    _, seq, _ = _der_tlv(ctx_val, 0)          # PrincipalName SEQUENCE content
+    f = _seq_fields(seq)
+    comps = []
+    ns = f.get(1)                              # name-string [1] = SEQUENCE OF GeneralString
+    if ns is not None:
+        _, soc, _ = _der_tlv(ns, 0)            # content of the SEQUENCE OF
+        for t, g in _der_children(soc):
+            comps.append(g.decode('latin-1'))
+    return comps
+
+
+def _encrypted_data(ctx_val):
+    """ctx_val wraps an EncryptedData SEQUENCE -> (etype, cipher_bytes)."""
+    _, seq, _ = _der_tlv(ctx_val, 0)
+    f = _seq_fields(seq)
+    etype = _inner_int(f[0])
+    cipher = b''
+    if 2 in f:
+        _, cipher, _ = _der_tlv(f[2], 0)       # cipher [2] OCTET STRING content
+    return etype, cipher
+
+
+def _hx(b):
+    return binascii.hexlify(b).decode()
+
+
+def _acct(name):
+    """Account name for a hashcat user field.
+
+    Machine accounts end in '$', which collides with hashcat's '$' field
+    separator and makes the hash unparseable, and there is no hashcat-safe way
+    to escape a literal '$' in that field. Drop a single trailing '$' for the
+    hash string ONLY; the field is cosmetic to the cracker (RC4 ignores it, AES
+    uses the salt). The true account name is kept in the console/log message and
+    the dedupe key (see _mach_note), and the machine-account nature is also
+    preserved in the AES salt (the 'host'+FQDN form), so no signal is lost.
+    """
+    return name[:-1] if name.endswith('$') else name
+
+
+def _mach_note(name):
+    """Annotation that keeps the real (machine) account name in human output."""
+    return ' [machine account: %s]' % name if name.endswith('$') else ''
+
+
+# Hash-string builders (layouts mirror impacket GetUserSPNs / GetNPUsers).
+def _fmt_krb5pa(etype, user, realm, cipher, salt=None):
+    """AS-REQ PA-ENC-TIMESTAMP hash."""
+    user = _acct(user)
+    if etype == _ET_RC4:
+        # hashcat 7500: salt is ignored for RC4; on-wire cipher is
+        # checksum(16) || enc, hashcat wants enc || checksum. Realm is
+        # upper-cased to stay byte-identical to the previous extractor.
+        blob = _hx(cipher[16:] + cipher[:16]).upper()
+        return '$krb5pa$23$%s$%s$dummy$%s' % (user, realm.upper(), blob)
+    if etype in (_ET_AES128, _ET_AES256):
+        # hashcat 19800/19900. Salt optional: if we captured the real KDC salt
+        # (ETYPE-INFO2) emit the explicit-salt form (correct for machine
+        # accounts); otherwise omit it and let hashcat derive UPPER(realm)+user.
+        if salt:
+            return '$krb5pa$%d$%s$%s$%s$%s' % (etype, user, realm, salt, _hx(cipher))
+        return '$krb5pa$%d$%s$%s$%s' % (etype, user, realm, _hx(cipher))
+    if etype in (_ET_DES_CRC, _ET_DES_MD5):
+        # hashcat 39300 (1) / 39000 (3): checksum(16) || enc_timestamp.
+        return '$krb5pa$%d$%s$%s$%s$%s' % (
+            etype, user, realm, _hx(cipher[:16]), _hx(cipher[16:]))
+    return None
+
+
+def _fmt_krb5asrep(etype, user, realm, cipher):
+    """AS-REP enc-part hash (always encrypted with the user's long-term key)."""
+    user = _acct(user)
+    if etype in (_ET_AES128, _ET_AES256):
+        # hashcat 32100/32200: checksum = last 12 bytes, then edata.
+        return '$krb5asrep$%d$%s$%s$%s$%s' % (
+            etype, user, realm, _hx(cipher[-12:]), _hx(cipher[:-12]))
+    # RC4 (18200) and DES fall to the user@realm:checksum$edata form.
+    return '$krb5asrep$%d$%s@%s:%s$%s' % (
+        etype, user, realm, _hx(cipher[:16]), _hx(cipher[16:]))
+
+
+def _fmt_krb5tgs(etype, user, realm, spn, cipher):
+    """TGS-REP ticket enc-part hash (encrypted with the service account key)."""
+    user = _acct(user)
+    spn = spn.replace(':', '~')
+    if etype in (_ET_AES128, _ET_AES256):
+        # checksum = last 12 bytes; note the asterisks wrap only the SPN.
+        return '$krb5tgs$%d$%s$%s$*%s*$%s$%s' % (
+            etype, user, realm, spn, _hx(cipher[-12:]), _hx(cipher[:-12]))
+    # RC4 (13100) and DES: checksum first 16; asterisks wrap user$realm$spn.
+    return '$krb5tgs$%d$*%s$%s$%s*$%s$%s' % (
+        etype, user, realm, spn, _hx(cipher[:16]), _hx(cipher[16:]))
+
+
+def _strip_framing(data):
+    """Return the Kerberos message starting at its [APPLICATION n] tag.
+
+    UDP/88 carries the message raw; TCP/88 prepends a 4-byte length. Detect
+    rather than trust the port direction.
+    """
+    if data and data[0] in _MSG_TAGS:
+        return data
+    if len(data) >= 5 and data[4] in _MSG_TAGS:
+        return data[4:]
+    return None
+
+
+def parse_kerberos(data, src, dst, salt_cache):
+    """Parse one Kerberos message. Returns a list of result tuples:
+    (outfile, hashstring, dedupe_key, console_label).
+
+    salt_cache maps client-ip -> {etype: salt_str}, populated from KRB-ERROR
+    PA-ETYPE-INFO2 and consumed by AES AS-REQ pre-auth. Caller owns its lifetime.
+    """
+    msg = _strip_framing(data)
+    if msg is None:
+        return []
+    try:
+        app_tag, app_val, _ = _der_tlv(msg, 0)
+        if app_tag not in _MSG_TAGS:
+            return []
+        _, body, _ = _der_tlv(app_val, 0)         # the KDC-REQ/REP/ERROR SEQUENCE
+        fields = _seq_fields(body)
+    except (ValueError, IndexError):
+        return []
+
+    try:
+        if app_tag == _TAG_AS_REQ:
+            return _handle_as_req(fields, src, salt_cache)
+        if app_tag == _TAG_AS_REP:
+            return _handle_kdc_rep(fields, as_rep=True)
+        if app_tag == _TAG_TGS_REP:
+            return _handle_kdc_rep(fields, as_rep=False)
+        if app_tag == _TAG_KRB_ERR:
+            _handle_krb_error(fields, dst, salt_cache)
+    except (ValueError, IndexError, KeyError):
+        return []
+    return []
+
+
+def _handle_as_req(fields, src, salt_cache):
+    """AS-REQ: pull cname/realm from req-body, PA-ENC-TIMESTAMP from padata."""
+    body = fields.get(4)                          # req-body [4]
+    padata = fields.get(3)                        # padata [3]
+    if body is None or padata is None:
+        return []
+    _, body_seq, _ = _der_tlv(body, 0)
+    bf = _seq_fields(body_seq)
+    if 1 not in bf or 2 not in bf:                # need cname + realm
+        return []
+    cname = _principal(bf[1])
+    realm = _inner_str(bf[2])
+    user = cname[0] if cname else ''
+    if not user:
+        return []
+
+    results = []
+    for ptype, pval in _iter_padata(padata):
+        if ptype != _PA_ENC_TIMESTAMP:
+            continue
+        etype, cipher = _encrypted_data_from_octets(pval)
+        if etype not in _KNOWN_ETYPES or not cipher:
+            continue
+        salt = salt_cache.get(src, {}).get(etype)
+        h = _fmt_krb5pa(etype, user, realm, cipher, salt)
+        if h:
+            results.append(('MSKerb.txt', h, 'krb5pa:%s:%d' % (user, etype),
+                            'MSKerb hash found: %s%s' % (h, _mach_note(user))))
+    return results
+
+
+def _handle_kdc_rep(fields, as_rep):
+    """AS-REP (crackable enc-part) or TGS-REP (crackable ticket enc-part)."""
+    crealm = _inner_str(fields[3]) if 3 in fields else ''
+    cname = _principal(fields[4]) if 4 in fields else []
+    user = cname[0] if cname else ''
+
+    if as_rep:
+        if 6 not in fields:
+            return []
+        etype, cipher = _encrypted_data(fields[6])
+        if etype not in _KNOWN_ETYPES or not cipher or not user:
+            return []
+        h = _fmt_krb5asrep(etype, user, crealm, cipher)
+        return [('ASREProast.txt', h, 'krb5asrep:%s:%d' % (user, etype),
+                 'AS-REP roastable hash found: %s%s' % (h, _mach_note(user)))]
+
+    # TGS-REP: the crackable part is the service Ticket's enc-part.
+    if 5 not in fields:
+        return []
+    _, tkt_app, _ = _der_tlv(fields[5], 0)        # [APPLICATION 1] Ticket
+    _, tkt_seq, _ = _der_tlv(tkt_app, 0)          # Ticket SEQUENCE
+    tf = _seq_fields(tkt_seq)
+    trealm = _inner_str(tf[1]) if 1 in tf else crealm
+    spn = '/'.join(_principal(tf[2])) if 2 in tf else ''
+    if 3 not in tf:
+        return []
+    etype, cipher = _encrypted_data(tf[3])
+    if etype not in _KNOWN_ETYPES or not cipher:
+        return []
+    label_user = user or spn
+    h = _fmt_krb5tgs(etype, label_user, trealm, spn, cipher)
+    return [('Kerberoast.txt', h, 'krb5tgs:%s:%d' % (spn, etype),
+             'Kerberoast hash found: %s%s' % (h, _mach_note(label_user)))]
+
+
+def _handle_krb_error(fields, dst, salt_cache):
+    """KRB-ERROR: cache PA-ETYPE-INFO2 salts, keyed by the client IP (dst)."""
+    edata = fields.get(12)                        # e-data [12] OCTET STRING
+    if edata is None:
+        return
+    _, octets, _ = _der_tlv(edata, 0)             # OCTET STRING content = METHOD-DATA
+    for ptype, pval in _iter_padata(octets):
+        if ptype != _PA_ETYPE_INFO2:
+            continue
+        _, seqof, _ = _der_tlv(pval, 0)           # SEQUENCE OF ETYPE-INFO2-ENTRY
+        for t, entry in _der_children(seqof):
+            ef = _seq_fields(entry)
+            if 0 not in ef or 1 not in ef:        # need etype + salt
+                continue
+            etype = _inner_int(ef[0])
+            salt = _inner_str(ef[1])
+            if etype in (_ET_AES128, _ET_AES256) and salt:
+                salt_cache.setdefault(dst, {})[etype] = salt
+
+
+def _iter_padata(seq_or_octets):
+    """Yield (padata-type, padata-value bytes) over a SEQUENCE OF PA-DATA.
+
+    Accepts either the padata context content (a SEQUENCE OF) or raw METHOD-DATA
+    octets. Each PA-DATA is SEQUENCE { padata-type [1] INTEGER, value [2] OCTET STRING }.
+    """
+    try:
+        _, soc, _ = _der_tlv(seq_or_octets, 0)
+    except (ValueError, IndexError):
+        return
+    for t, pa in _der_children(soc):
+        if t != 0x30:                             # each PA-DATA is a SEQUENCE
+            continue
+        pf = _seq_fields(pa)
+        if 1 not in pf or 2 not in pf:
+            continue
+        ptype = _inner_int(pf[1])
+        _, pval, _ = _der_tlv(pf[2], 0)           # padata-value OCTET STRING content
+        yield ptype, pval
+
+
+def _encrypted_data_from_octets(octets):
+    """padata-value octets for PA-ENC-TIMESTAMP are a DER EncryptedData SEQUENCE."""
+    f = _seq_fields_of(octets)
+    etype = _inner_int(f[0])
+    cipher = b''
+    if 2 in f:
+        _, cipher, _ = _der_tlv(f[2], 0)
+    return etype, cipher
+
+
+def _seq_fields_of(der_bytes):
+    """Unwrap an outer SEQUENCE and return its context fields."""
+    _, seq, _ = _der_tlv(der_bytes, 0)
+    return _seq_fields(seq)
+
+
 def extract_kerberos(payload, src, sport, dst, dport):
-    """Extract Kerberos AS-REQ Pre-Auth (etype 23)"""
+    """Extract Kerberos pre-auth, AS-REP-roast and Kerberoast hashes.
+
+    Handles RC4, AES128/256 and DES across AS-REQ PA-ENC-TIMESTAMP, AS-REP
+    enc-part and TGS-REP ticket enc-part via DER parsing (see parse_kerberos).
+    """
     if is_protocol_disabled('KERBEROS'):
         return
-        
-    if len(payload) < 50:
-        return
-        
-    try:
-        MsgType = payload[17:18]
-        EncType = payload[39:40]
-        
-        if MsgType == b"\x0a" and EncType == b"\x17":
-            if payload[40:44] in {b"\xa2\x36\x04\x34", b"\xa2\x35\x04\x33"}:
-                HashLen = struct.unpack('<b', payload[41:42])[0]
-                if HashLen in {53, 54}:
-                    Hash = payload[44:44 + HashLen]
-                    SwitchHash = Hash[16:] + Hash[0:16]
-                    
-                    name_offset = 144 if HashLen == 54 else 143
-                    NameLen = struct.unpack('<b', payload[name_offset:name_offset + 1])[0]
-                    Name = payload[name_offset + 1:name_offset + 1 + NameLen]
-                    
-                    domain_offset = name_offset + 1 + NameLen + 3
-                    DomainLen = struct.unpack('<b', payload[domain_offset:domain_offset + 1])[0]
-                    Domain = payload[domain_offset + 1:domain_offset + 1 + DomainLen]
-                    
-                    BuildHash = f'$krb5pa$23${Name.decode("latin-1")}${Domain.decode("latin-1").upper()}$dummy${binascii.hexlify(SwitchHash).decode("latin-1").upper()}'
-                    msg = f'MSKerb hash found: {BuildHash}'
-                    print_and_log(src, sport, dst, dport, msg, credential_key=f'Kerberos:{Name.decode("latin-1")}')
-                    write_data('MSKerb.txt', BuildHash, Name.decode('latin-1'))
-            else:
-                HashLen = struct.unpack('<b', payload[48:49])[0]
-                Hash = payload[49:49 + HashLen]
-                SwitchHash = Hash[16:] + Hash[0:16]
-                
-                NameLen = struct.unpack('<b', payload[HashLen + 97:HashLen + 98])[0]
-                Name = payload[HashLen + 98:HashLen + 98 + NameLen]
-                
-                DomainLen = struct.unpack('<b', payload[HashLen + 98 + NameLen + 3:HashLen + 98 + NameLen + 4])[0]
-                Domain = payload[HashLen + 98 + NameLen + 4:HashLen + 98 + NameLen + 4 + DomainLen]
-                
-                BuildHash = f'$krb5pa$23${Name.decode("latin-1")}${Domain.decode("latin-1").upper()}$dummy${binascii.hexlify(SwitchHash).decode("latin-1").upper()}'
-                msg = f'MSKerb hash found: {BuildHash}'
-                print_and_log(src, sport, dst, dport, msg, credential_key=f'Kerberos:{Name.decode("latin-1")}')
-                write_data('MSKerb.txt', BuildHash, Name.decode('latin-1'))
-    except (IndexError, struct.error, UnicodeDecodeError):
-        pass
+    for outfile, hashstring, dedupe_key, console_label in parse_kerberos(
+            payload, src, dst, kerberos_salts):
+        print_and_log(src, sport, dst, dport, console_label,
+                      credential_key=dedupe_key)
+        write_data(outfile, hashstring, dedupe_key)
 
 def extract_cleartext(payload, src, sport, dst, dport):
     """Extract cleartext credentials (IRC, FTP, SNMP, MSSQL)"""
@@ -627,13 +954,14 @@ def process_packet(packet):
 def process_pcap(fname):
     """Process a PCAP/PCAPNG file"""
     global detected_offset, ntlm_challenge, ftp_users, seen_credentials, logged_messages
-    
+
     # Reset state for new file
     detected_offset = None
     ntlm_challenge.clear()
     ftp_users.clear()
     seen_credentials.clear()
     logged_messages.clear()
+    kerberos_salts.clear()
     
     start_time = time.time()
     file_size = os.path.getsize(fname) / (1024 * 1024)
