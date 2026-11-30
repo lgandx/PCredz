@@ -9,7 +9,7 @@ PCredz extracts credentials and authentication tokens from network traffic (PCAP
 Extract credentials from both IPv4 and IPv6 traffic:
 
 - **NTLM**: NTLMv1/v2 hashes from HTTP, SMB, LDAP, MSSQL, DCE-RPC, and more
-- **Kerberos**: AS-REQ Pre-Auth (etype 23) hashes
+- **Kerberos**: AS-REQ Pre-Auth, AS-REP roast, and Kerberoast hashes (RC4, AES128/256, and DES etypes)
 - **HTTP**: Basic authentication, form fields (passwords, API keys, tokens)
 - **FTP**: USER/PASS commands
 - **IRC**: NICK/USER/PASS authentication
@@ -26,7 +26,9 @@ Extract credentials from both IPv4 and IPv6 traffic:
 - **Hashcat compatible**: All hashes formatted for direct use with hashcat
   - NTLMv1: `-m 5500`
   - NTLMv2: `-m 5600`
-  - Kerberos: `-m 7500`
+  - Kerberos AS-REQ Pre-Auth (MSKerb.txt): RC4 `-m 7500`, AES128 `-m 19800`, AES256 `-m 19900`, DES `-m 39000`
+  - Kerberos AS-REP roast (ASREProast.txt): RC4 `-m 18200`, AES128 `-m 32100`, AES256 `-m 32200`, DES `-m 38600`
+  - Kerberoast (Kerberoast.txt): RC4 `-m 13100`, AES128 `-m 19600`, AES256 `-m 19700`, DES `-m 38500`
 - **Organized logs**: Separate files for each credential type in `logs/` directory
 - **Session log**: Complete timeline in `CredentialDump-Session.log`
 - **Deduplication**: Same credentials only logged once (unless `-v` flag used)
@@ -121,7 +123,9 @@ All credentials are saved to the `logs/` directory:
 logs/
 ├── NTLMv1.txt              # NTLMv1 hashes (hashcat -m 5500)
 ├── NTLMv2.txt              # NTLMv2 hashes (hashcat -m 5600)
-├── MSKerb.txt              # Kerberos hashes (hashcat -m 7500)
+├── MSKerb.txt              # Kerberos AS-REQ Pre-Auth hashes (RC4 -m 7500, AES -m 19800/19900, DES -m 39000)
+├── ASREProast.txt          # Kerberos AS-REP roast hashes (RC4 -m 18200, AES -m 32100/32200, DES -m 38600)
+├── Kerberoast.txt          # Kerberoast hashes (RC4 -m 13100, AES -m 19600/19700, DES -m 38500)
 ├── HTTP-Basic.txt          # HTTP Basic auth credentials
 ├── HTTP-PasswordFields.txt # HTTP form fields and API keys
 ├── FTP-Plaintext.txt       # FTP credentials
